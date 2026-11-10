@@ -1,0 +1,41 @@
+# A lab in one file:  deploy-stack stack.example.toml --dry-run
+#
+# Each [vm.NAME] table is one `deploy-vm`. Keys are deploy-vm's long option names
+# (platform ip dhcp prefix gateway dns1 dns2 dns-suffix backend base network cpus
+# ram mac-address guest-os install run script file add-user ssh-key ssh-user
+# reset-password range). Connection settings (server, user, datastore) and shared
+# defaults (gateway, DNS, base) come from your config file and profile, as for
+# deploy-vm; passwords are prompted for, never stored here.
+#
+# Top-level keys other than the four below apply to every VM. List keys (install
+# run script file add-user ssh-key reset-password) ADD UP with the VM's own; any
+# other key is overridden by the VM's. Paths in script, file and ssh-key are
+# relative to this file. The scripts and files below are examples: create them or
+# remove those lines before running.
+
+profile = "ubuntu"     # optional; else --profile / $VMSETUP_PROFILE / [defaults] profile
+wait = true            # optional; same as --wait (--no-wait overrides)
+timeout = 40           # optional minutes for --wait; same as --timeout
+jobs = 3               # optional; same as -j
+
+install = ["curl", "htop"]
+ssh-key = ["~/.ssh/id_ed25519.pub"]
+add-user = ["alice"]   # key-only with passwordless sudo, because ssh-key is set
+
+[vm.web01]
+ip = "192.168.1.50"
+install = ["nginx"]
+run = ["systemctl enable --now nginx"]
+
+[vm.db01]
+ip = "192.168.1.60/24"
+ram = 8192
+install = ["postgresql"]
+script = ["scripts/db-init.sh"]
+file = ["files/schema.sql"]
+
+# One VM per number: k8s-61, k8s-62, k8s-63 at 192.168.1.61 .. 63
+[vm."k8s-{n}"]
+range = "61-63"
+ip = "192.168.1.{n}"
+install = ["containerd"]

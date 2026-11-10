@@ -20,7 +20,6 @@ import argparse
 import logging
 import shlex
 import sys
-import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +33,7 @@ from vmkit.validate import validate_cpus, validate_mac, validate_memory
 import recipes
 from cli._common import (
     DEFAULT_LINUX_BACKEND,
+    DEFAULT_WAIT_TIMEOUT_MIN,
     WaitTarget,
     add_wait_args,
     add_connection_args,
@@ -48,8 +48,7 @@ from cli._common import (
     resolve_password,
     setup_cli_logging,
     tag_batch_log_lines,
-    wait_exit_code,
-    wait_for_deployed,
+    run_wait,
 )
 from cli._config import (
     ACCESS_KEYS, CLONE_KEYS, NETWORK_KEYS, add_config_args, apply_config,
@@ -75,8 +74,12 @@ def _ip_or_cidr(value: str) -> tuple[str, int | None]:
     return addr, configgen.validate_prefix(prefix) if sep else None
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def build_parser(
+    parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser,
+) -> argparse.ArgumentParser:
+    """deploy-vm's parser. deploy-stack passes a subclass whose ``error()`` raises,
+    so each VM of a stack file is validated by exactly these rules."""
+    parser = parser_class(
         prog="deploy-vm",
         description=(
             "Deploy a VM in one step: generate its hostname and network first-boot "
@@ -230,7 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("-v", "--verbose", action="store_true",
                      help="Verbose (DEBUG) console output.")
 
-    add_wait_args(parser, switch=True)
+    add_wait_args(parser)
     add_config_args(parser)
     return parser
 
@@ -588,36 +591,18 @@ def main() -> None:
         log.info("Config ISO kept at %s.", result.iso_path)
 
     if args.wait:
-        code = _wait(args, plan, password, [spec], batch=False)
+        code = run_wait(log, batch_connector(args, password), wait_targets(plan, [spec]),
+                        timeout_min=args.timeout, batch=False)
         if code:
             sys.exit(code)
 
 
-def _wait(
-    args: argparse.Namespace,
-    plan: Plan,
-    password: str,
-    specs: list[recipes.DeploySpec],
-    *,
-    batch: bool,
-) -> int:
-    """Wait for the deployed VMs' first boot; returns the exit code (0 = all ready)."""
-    targets = [
+def wait_targets(plan: Plan, specs: list[recipes.DeploySpec]) -> list[WaitTarget]:
+    return [
         WaitTarget(spec.name, spec.network.ip if spec.network.mode == "static" else None,
                    plan.ssh_user())
         for spec in specs
     ]
-    cancel = threading.Event()
-    with exit_on_error(log, "Wait"):
-        try:
-            statuses = wait_for_deployed(
-                log, batch_connector(args, password), targets,
-                timeout_min=args.timeout, cancel=cancel,
-            )
-        except KeyboardInterrupt:
-            log.warning("Cancelled. The VMs keep running; first boot is unaffected.")
-            return 130
-    return wait_exit_code(statuses, batch=batch)
 
 
 def _deploy_batch(
@@ -627,13 +612,43 @@ def _deploy_batch(
     targets: list[tuple[str, str | None, Path | None]],
     clone_options: dict,
 ) -> None:
-    label = args.name.replace(recipes.PLACEHOLDER, "N")
+    """``deploy-vm --range``: one template, many VMs."""
+    deploy_many(
+        args, specs,
+        label=args.name.replace(recipes.PLACEHOLDER, "N"),
+        headline=f"Deploy {len(specs)} VMs: {specs[0].name} .. {specs[-1].name}  "
+                 f"(base: {args.base}, datastore: {args.datastore}, %d at a time)",
+        jobs=args.jobs, shared=clone_options,
+        keep_isos={name: keep for name, _, keep in targets if keep},
+        wait=wait_targets(plan, specs) if args.wait else None, timeout_min=args.timeout,
+    )
+
+
+def deploy_many(
+    args: argparse.Namespace,
+    specs: list[recipes.DeploySpec],
+    *,
+    label: str,
+    headline: str,
+    jobs: int,
+    shared: dict,
+    per_vm: dict[str, dict] | None = None,
+    keep_isos: dict[str, Path] | None = None,
+    wait: list[WaitTarget] | None = None,
+    timeout_min: int = DEFAULT_WAIT_TIMEOUT_MIN,
+) -> None:
+    """Deploy ``specs`` as one checked batch, log the summary, optionally wait for
+    first boot, and exit with the batch's code. Shared by ``--range`` and deploy-stack.
+
+    ``args`` supplies the connection (server, user, port, password) and ``verbose``;
+    ``headline`` has one ``%d`` for the number of VMs run at a time. ``wait`` lists
+    the VMs to wait for; any that failed to deploy are left out.
+    """
     setup_cli_logging(label, args.verbose)
     tag_batch_log_lines()
-    jobs = min(args.jobs, len(specs))
+    jobs = min(jobs, len(specs))
     log.info("=" * 60)
-    log.info("Deploy %d VMs: %s .. %s  (base: %s, datastore: %s, %d at a time)",
-             len(specs), specs[0].name, specs[-1].name, args.base, args.datastore, jobs)
+    log.info(headline, jobs)
     log.info("=" * 60)
 
     password = resolve_password(args)
@@ -651,21 +666,23 @@ def _deploy_batch(
     with exit_on_error(log, "Deploy batch"):
         result = recipes.deploy_batch(
             batch_connector(args, password), specs,
-            jobs=jobs,
-            keep_isos={name: keep for name, _, keep in targets if keep},
+            jobs=jobs, keep_isos=keep_isos, per_vm=per_vm,
             on_plan=on_plan, on_outcome=on_outcome,
-            **clone_options,
+            **shared,
         )
 
     log_batch_summary(log, result, lambda r: f"MAC {r.clone.mac}"
                       + (", powering through first boot" if r.clone.powered_on else ""))
     code = batch_exit_code(result)
-    if args.wait and not result.cancelled and result.succeeded:
+    if wait and not result.cancelled:
         # Waiting happens after the whole batch: it must not hold -j worker slots.
-        # (Failures elsewhere in the batch don't stop us waiting for the rest.)
-        deployed = [o.item for o in result.succeeded]
-        wait_code = _wait(args, plan, password, deployed, batch=True)
-        code = code or wait_code
+        # Failures elsewhere in the batch don't stop us waiting for the rest.
+        deployed = {o.name for o in result.succeeded}
+        targets = [t for t in wait if t.name in deployed]
+        if targets:
+            wait_code = run_wait(log, batch_connector(args, password), targets,
+                                 timeout_min=timeout_min, batch=True)
+            code = code or wait_code
     sys.exit(code)
 
 

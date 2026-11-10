@@ -5,7 +5,6 @@ import getpass
 import logging
 import os
 import sys
-import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -298,18 +297,30 @@ class WaitTarget:
     ssh_user: str | None = None
 
 
-def add_wait_args(parser: argparse.ArgumentParser, *, switch: bool) -> None:
-    """Add --timeout (and, for deploy-vm, --wait) to ``parser``."""
+def add_wait_args(parser: argparse.ArgumentParser, *, stack: bool = False) -> None:
+    """Add --wait and --timeout to ``parser``.
+
+    For deploy-stack (``stack=True``) both default to "not given" so the stack
+    file's ``wait`` / ``timeout`` can fill in; a flag still beats the file.
+    """
     group = parser.add_argument_group("first-boot status")
-    if switch:
+    note = ("Needs a base image baked with this repo's runner (re-run bake-base "
+            "once). Linux only.")
+    if stack:
+        group.add_argument(
+            "--wait", action=argparse.BooleanOptionalAction, default=None,
+            help="Wait for every VM's first boot to finish and report pass/fail, its IP "
+                 f"and an ssh line (overrides the file's wait). {note}",
+        )
+    else:
         group.add_argument(
             "--wait", action="store_true",
             help="After powering on, wait for the first boot to finish and report "
-                 "pass/fail, the guest IP and an ssh line. Needs a base image baked with "
-                 "this repo's runner (re-run bake-base once). Linux only.",
+                 f"pass/fail, the guest IP and an ssh line. {note}",
         )
     group.add_argument(
-        "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_MIN, metavar="MIN",
+        "--timeout", type=int, default=None if stack else DEFAULT_WAIT_TIMEOUT_MIN,
+        metavar="MIN",
         help="With --wait: give up on a VM's first boot after this many minutes "
              f"(default: {DEFAULT_WAIT_TIMEOUT_MIN}).",
     )
@@ -331,7 +342,6 @@ def wait_for_deployed(
     targets: Sequence[WaitTarget],
     *,
     timeout_min: int,
-    cancel: threading.Event | None = None,
 ) -> dict[str, "recipes.FirstbootStatus"]:
     """Wait for ``targets`` together, logging progress and one result line each.
 
@@ -352,7 +362,7 @@ def wait_for_deployed(
     try:
         statuses = recipes.wait_for_firstboot(
             conn, list(by_name), timeout=timeout_min * 60,
-            should_cancel=cancel.is_set if cancel else None, on_change=on_change,
+            on_change=on_change,
         )
     finally:
         conn.close()
@@ -362,6 +372,25 @@ def wait_for_deployed(
         for line in describe_wait(by_name[name], status, width):
             (log.info if status.ready else log.error)("%s", line)
     return statuses
+
+
+def run_wait(
+    log: logging.Logger,
+    connect: Callable[[], vmkit.Connection],
+    targets: Sequence[WaitTarget],
+    *,
+    timeout_min: int,
+    batch: bool,
+) -> int:
+    """``wait_for_deployed`` with the CLI's error mapping and Ctrl-C handling.
+    Returns the exit code: 0 if every VM is ready."""
+    with exit_on_error(log, "Wait"):
+        try:
+            statuses = wait_for_deployed(log, connect, targets, timeout_min=timeout_min)
+        except KeyboardInterrupt:
+            log.warning("Cancelled. The VMs keep running; first boot is unaffected.")
+            return EXIT_CANCELLED
+    return wait_exit_code(statuses, batch=batch)
 
 
 def describe_wait(target: WaitTarget, status: "recipes.FirstbootStatus", width: int = 0) -> list[str]:

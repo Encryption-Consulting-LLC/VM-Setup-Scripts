@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 deploy-vm = "cli.deploy_vm:main"
+deploy-stack = "cli.deploy_stack:main"
 install-base = "cli.install_base:main"
 bake-base = "cli.bake_base:main"
 clone-vm = "cli.clone_vm:main"

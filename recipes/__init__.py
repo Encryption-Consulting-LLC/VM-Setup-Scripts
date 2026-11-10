@@ -9,6 +9,7 @@ libraries: parameters in, results or exceptions out, no prompting, printing or
                              scripts -> config ISO -> clone
     install(conn, name=..., installer=..., seed=...)  autoinstall a -base-pre VM from scratch
     deploy_batch(connect, specs, ...) / update_batch(connect, names, ...)  many VMs, -j at a time
+    load_stack(path) / argv_for(vm)  a stack file -> the deploy-vm arguments of each VM
     wait_for_firstboot(conn, names, ...)  poll deployed VMs' first-boot status (guestinfo)
     bake(conn, name=..., pre=..., setup_dir=...)  generalize a -base-pre clone into a base
 """
@@ -52,6 +53,7 @@ from recipes._setup import (
     render_setup_scripts,
     validate_setup,
 )
+from recipes._stack import Stack, StackError, StackVm, argv_for, load_stack, select_vms
 from recipes._update import update_batch
 from recipes._wait import FirstbootStatus, wait_for_firstboot
 from recipes._install import (
@@ -92,6 +94,9 @@ __all__ = [
     "SCRIPT_SUFFIX",
     "SETUP_SCRIPT",
     "SetupSpec",
+    "Stack",
+    "StackError",
+    "StackVm",
     "UserSpec",
     "BakeResult",
     "BakeTimeoutError",
@@ -106,13 +111,16 @@ __all__ = [
     "bake",
     "build_bake_iso",
     "build_deploy_iso",
+    "argv_for",
     "build_setup",
     "deploy",
     "install",
+    "load_stack",
     "read_ssh_keys",
     "render_script_phases",
     "render_scripts",
     "render_setup_scripts",
+    "select_vms",
     "validate_setup",
     "wait_for_firstboot",
     "wait_for_power_off",

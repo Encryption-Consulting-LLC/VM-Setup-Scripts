@@ -156,8 +156,13 @@ def preflight_deploy_batch(
     mem_mb: int,
     max_usage_pct: float = 80.0,
     skip_disk_check: bool = False,
+    per_vm: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> vmkit.CapacityPlan | None:
     """Check a whole deploy batch before any of it starts.
+
+    ``per_vm`` maps a VM's name to clone settings (``base``, ``cpus``,
+    ``mem_mb``, ``mac``, ...) that replace the shared ones for that VM, so a
+    stack of differently sized VMs is planned by what each will really use.
 
     Raises ``BatchPreflightError`` listing every problem found: duplicate names
     or static IPs within the batch, names already on the host, scripts that
@@ -173,6 +178,10 @@ def preflight_deploy_batch(
     ips = [s.network.ip for s in specs if s.network.mode == "static" and s.network.ip]
     for ip in sorted({ip for ip in ips if ips.count(ip) > 1}):
         problems.append(f"IP {ip} is given to {ips.count(ip)} VMs")
+    per_vm = per_vm or {}
+    macs = [m.lower() for s in specs if (m := per_vm.get(s.name, {}).get("mac"))]
+    for mac in sorted({m for m in macs if macs.count(m) > 1}):
+        problems.append(f"MAC {mac} is given to {macs.count(mac)} VMs")
     existing = vmkit.list_vm_names(conn.content)
     for name in names:
         if name in existing:
@@ -190,7 +199,11 @@ def preflight_deploy_batch(
         return None
     plan = vmkit.plan_capacity(
         conn.content, datastore,
-        [vmkit.VmSpec(name=s.name, base=base, cpus=cpus, mem_mb=mem_mb) for s in specs],
+        [vmkit.VmSpec(name=s.name,
+                      base=per_vm.get(s.name, {}).get("base", base),
+                      cpus=per_vm.get(s.name, {}).get("cpus", cpus),
+                      mem_mb=per_vm.get(s.name, {}).get("mem_mb", mem_mb))
+         for s in specs],
         max_usage_pct,
     )
     return plan.raise_if_insufficient()
@@ -208,6 +221,7 @@ def deploy_batch(
     max_usage_pct: float = 80.0,
     skip_disk_check: bool = False,
     keep_isos: Mapping[str, Path] | None = None,
+    per_vm: Mapping[str, Mapping[str, Any]] | None = None,
     cancel: threading.Event | None = None,
     on_outcome: Callable[[Outcome[DeploySpec]], None] | None = None,
     on_plan: Callable[[vmkit.CapacityPlan], None] | None = None,
@@ -220,6 +234,9 @@ def deploy_batch(
     A VM that fails has its partial clone files deleted unless it registered.
     ``clone_options`` go to every ``vmkit.clone_workflow`` (network, guest_os,
     power_on, ...); a fixed ``mac`` is refused, since VMs would share it.
+    ``per_vm[name]`` holds settings that replace the shared ``base``, ``cpus``,
+    ``mem_mb`` and ``clone_options`` for that VM alone (a ``mac`` is fine there);
+    the datastore stays one per batch.
 
     Raises ``BatchPreflightError`` / ``vmkit.InsufficientSpaceError`` before
     anything starts; after that, failures are per VM in the result.
@@ -227,12 +244,13 @@ def deploy_batch(
     if "mac" in clone_options:
         raise ValueError("a batch cannot share one MAC; leave mac unset")
     keep_isos = dict(keep_isos or {})
+    per_vm = {name: dict(opts) for name, opts in (per_vm or {}).items()}
 
     conn = connect()
     try:
         plan = preflight_deploy_batch(
             conn, specs, base=base, datastore=datastore, cpus=cpus, mem_mb=mem_mb,
-            max_usage_pct=max_usage_pct, skip_disk_check=skip_disk_check,
+            max_usage_pct=max_usage_pct, skip_disk_check=skip_disk_check, per_vm=per_vm,
         )
     finally:
         conn.close()
@@ -242,18 +260,20 @@ def deploy_batch(
     used: set[str] = set()
     macs = {}
     for spec in specs:
-        macs[spec.name] = vmkit.random_mac(used)
+        macs[spec.name] = per_vm.get(spec.name, {}).get("mac") or vmkit.random_mac(used)
         used.add(macs[spec.name])
 
     def work(conn: vmkit.Connection, spec: DeploySpec, should_cancel: Callable[[], bool]):
+        options = dict(
+            base=base, cpus=cpus, mem_mb=mem_mb, mac=macs[spec.name], **clone_options
+        ) | per_vm.get(spec.name, {})
         return deploy(
             conn, spec,
             keep_iso=keep_isos.get(spec.name),
-            base=base, datastore=datastore, cpus=cpus, mem_mb=mem_mb,
-            mac=macs[spec.name],
+            datastore=datastore,
             max_usage_pct=max_usage_pct, skip_disk_check=skip_disk_check,
             progress_context=spec.name, should_cancel=should_cancel,
-            **clone_options,
+            **options,
         )
 
     return run_batch(
