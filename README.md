@@ -285,6 +285,10 @@ dns1 = "192.168.1.10"
   `$XDG_CONFIG_HOME`), then `./vm-setup.toml`. `--config FILE` or `$VMSETUP_CONFIG`
   uses that one file instead.
 - **Precedence:** flag > profile > `[defaults]` > built-in default.
+- **Default profile:** `profile = "ubuntu"` under `[defaults]` applies that profile when
+  there is no `--profile` or `$VMSETUP_PROFILE` (the flag wins, then the variable). It is
+  not an option, and is an error inside a `[profile.X]` table. An unknown name fails
+  like `--profile nope`.
 - **Keys** are the long option names: `server user port datastore base network
   guest-os cpus ram max-usage platform backend dhcp prefix gateway dns1 dns2
   dns-suffix`, plus `installer seed disk-gb` for `install-base`. Each command uses

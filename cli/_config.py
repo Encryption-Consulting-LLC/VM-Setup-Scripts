@@ -6,6 +6,7 @@ VM, gateway, DNS, ...) live in TOML:
     [defaults]              # applies to every command
     server = "esxi.example.com"
     user = "root"
+    profile = "ubuntu"      # optional: the profile to use when none is asked for
 
     [profile.ubuntu]        # applies with --profile ubuntu (or $VMSETUP_PROFILE)
     platform = "linux"
@@ -24,7 +25,9 @@ Files, lowest precedence first (a later file overrides an earlier one):
 ``--config FILE`` or ``$VMSETUP_CONFIG`` replaces both with that one file.
 
 Overall precedence: command-line flag > profile > [defaults] > built-in default.
-A profile beats every file's ``[defaults]``.
+A profile beats every file's ``[defaults]``. Which profile applies: ``--profile``,
+else ``$VMSETUP_PROFILE``, else ``[defaults] profile`` (``profile`` is not an
+option; it is only allowed there, never inside a ``[profile.X]`` table).
 
 Values are validated through the same argparse ``type=`` / ``choices`` as the
 flag, so a bad config value fails just like a bad flag, naming the file.
@@ -102,10 +105,22 @@ def _read(path: Path) -> dict[str, Any]:
     return data
 
 
-def _check_table(table: dict[str, Any], where: str) -> dict[str, Any]:
+def _check_table(
+    table: dict[str, Any], where: str, *, allow_profile: bool = False
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for raw_key, value in table.items():
         key = _normalize(raw_key)
+        if key == "profile":
+            if not allow_profile:
+                raise ConfigError(
+                    f"{where}: 'profile' cannot be set inside a profile. Name the default "
+                    "profile in [defaults]: profile = \"NAME\"."
+                )
+            if not isinstance(value, str) or not value:
+                raise ConfigError(f"{where}: 'profile' must be a profile name, got {value!r}.")
+            out[key] = value
+            continue
         if key in _SECRET_KEYS:
             raise ConfigError(
                 f"{where}: '{raw_key}' is not allowed in a config file. Passwords are "
@@ -124,7 +139,9 @@ def load_settings(
     """Merge the config files into ``{key: (value, source)}``.
 
     ``source`` names the file and table a value came from, for error messages.
-    Raises ``ConfigError`` for an unreadable file, a bad key, or an unknown profile.
+    With no ``profile``, the one named by ``[defaults] profile`` (if any) applies;
+    that key is not returned. Raises ``ConfigError`` for an unreadable file, a bad
+    key, or an unknown profile.
     """
     if paths is None:
         paths = config_paths(explicit)
@@ -139,8 +156,15 @@ def load_settings(
 
     merged: dict[str, tuple[Any, str]] = {}
     for path, data in files:
-        for key, value in _check_table(data.get("defaults", {}), f"{path} [defaults]").items():
-            merged[key] = (value, f"{path} [defaults]")
+        where = f"{path} [defaults]"
+        for key, value in _check_table(data.get("defaults", {}), where, allow_profile=True).items():
+            merged[key] = (value, where)
+
+    default_profile = merged.pop("profile", None)
+    origin = ""
+    if not profile and default_profile:
+        profile = default_profile[0]
+        origin = f" (named by 'profile' in {default_profile[1]})"
 
     if profile:
         found = False
@@ -156,7 +180,7 @@ def load_settings(
             available = sorted({name for _, data in files for name in data.get("profile", {})})
             searched = ", ".join(str(p) for p in paths)
             raise ConfigError(
-                f"Profile '{profile}' not found (searched: {searched}). "
+                f"Profile '{profile}' not found{origin} (searched: {searched}). "
                 + (f"Available: {', '.join(available)}." if available else "No profiles defined.")
             )
     return merged

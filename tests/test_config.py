@@ -230,3 +230,64 @@ def test_windows_ignores_the_shared_ssh_key(tmp_path, monkeypatch):
     args = deploy_args(tmp_path, monkeypatch, body, ["dc01", "--dhcp", "--profile", "win"])
     deploy_vm._check_platform(args, deploy_vm.build_parser())  # no error
     assert args.ssh_key == [] and args.ssh_user is None
+
+
+# --------------------------------------------------------------------------- #
+# [defaults] profile                                                          #
+# --------------------------------------------------------------------------- #
+DEFAULT_PROFILE = CONFIG.replace('cpus = 4\n', 'cpus = 4\nprofile = "ubuntu"\n', 1)
+
+
+@pytest.fixture
+def default_profile_config(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text(DEFAULT_PROFILE)
+    monkeypatch.setenv("VMSETUP_CONFIG", str(path))
+    monkeypatch.delenv("VMSETUP_PROFILE", raising=False)
+    return path
+
+
+def test_default_profile_applies_when_none_is_asked_for(default_profile_config):
+    args, applied = parse(clone_vm, CLONE_KEYS, ["-n", "web01"])
+    assert args.base == "ub-24.04-base" and args.datastore == "fast-ssd"
+    assert "profile" not in applied  # not an option key
+
+
+def test_profile_flag_beats_environment_beats_default(default_profile_config, monkeypatch):
+    monkeypatch.setenv("VMSETUP_PROFILE", "lab")
+    args, _ = parse(gen_network, NETWORK_KEYS, [])
+    assert args.dhcp is True  # $VMSETUP_PROFILE beat [defaults] profile
+    args, _ = parse(gen_network, NETWORK_KEYS, ["--profile", "ubuntu"])
+    assert args.dhcp is False and args.gateway == "192.168.1.1"  # --profile beat both
+
+
+def test_default_profile_is_not_returned_as_a_setting(default_profile_config):
+    assert "profile" not in load_settings(paths=[default_profile_config])
+
+
+def test_unknown_default_profile_fails_like_an_unknown_profile(tmp_path):
+    path = tmp_path / "c.toml"
+    path.write_text('[defaults]\nprofile = "nope"\n[profile.a]\nbase = "b"\n')
+    with pytest.raises(ConfigError, match=r"Profile 'nope' not found.*Available: a"):
+        load_settings(paths=[path])
+
+
+def test_profile_key_inside_a_profile_is_an_error(tmp_path):
+    path = tmp_path / "c.toml"
+    path.write_text('[profile.a]\nprofile = "b"\n')
+    with pytest.raises(ConfigError, match="cannot be set inside a profile"):
+        load_settings("a", paths=[path])
+
+
+def test_default_profile_must_be_a_name(tmp_path):
+    path = tmp_path / "c.toml"
+    path.write_text("[defaults]\nprofile = 3\n")
+    with pytest.raises(ConfigError, match="must be a profile name"):
+        load_settings(paths=[path])
+
+
+def test_later_file_can_change_the_default_profile(tmp_path):
+    user, project = tmp_path / "user.toml", tmp_path / "project.toml"
+    user.write_text('[defaults]\nprofile = "a"\n[profile.a]\nbase = "A"\n[profile.b]\nbase = "B"\n')
+    project.write_text('[defaults]\nprofile = "b"\n')
+    assert load_settings(paths=[user, project])["base"][0] == "B"

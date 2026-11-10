@@ -6,11 +6,13 @@
 # or taken from $VMSETUP_PASSWORD.
 #
 # Precedence: command-line flag > [profile.<name>] > [defaults] > built-in default.
+# Which profile applies: --profile, else $VMSETUP_PROFILE, else `profile` below.
 
 [defaults]
 server = "esxi.example.com"
 user = "root"
 datastore = "datastore1"
+# profile = "ubuntu"         # used when no --profile / $VMSETUP_PROFILE is given
 
 # deploy-vm web01 --profile ubuntu --ip 192.168.1.50
 [profile.ubuntu]
