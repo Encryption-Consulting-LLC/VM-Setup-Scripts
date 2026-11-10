@@ -5,8 +5,10 @@ import getpass
 import logging
 import os
 import sys
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import configgen
 import isokit
@@ -20,8 +22,18 @@ from recipes import PowerOffTimeoutError
 EXIT_BATCH_FAILED = 8
 #: Exit code for a batch stopped with Ctrl-C.
 EXIT_CANCELLED = 130
+#: ``--wait``: the VM's first boot reported a failure.
+EXIT_FIRSTBOOT_FAILED = 9
+#: ``--wait``: the VM never reported a status (its base predates ``--wait``).
+EXIT_NO_STATUS = 10
+#: ``--wait``: the first boot did not finish within ``--timeout``. Same code as
+#: a bake or install timing out.
+EXIT_TIMEOUT = 7
 
 PASSWORD_ENV = "VMSETUP_PASSWORD"
+
+#: ``--timeout`` default, in minutes: first boot plus a package install or two.
+DEFAULT_WAIT_TIMEOUT_MIN = 30
 
 #: The Ubuntu Server base image manages its network with netplan.
 DEFAULT_LINUX_BACKEND = "netplan"
@@ -100,7 +112,8 @@ def exit_on_error(log: logging.Logger, action: str) -> Iterator[None]:
     2 connection / authentication, 3 VM already exists or not found,
     4 any other failure, 5 config ISO could not be built,
     6 not enough datastore space, 7 a bake or install did not finish in time.
-    (8, a batch with failed VMs, is set by ``batch_exit_code`` after the run.)
+    (8, a batch with failed VMs, is set by ``batch_exit_code`` after the run;
+    7, 9 and 10 for ``--wait`` by ``wait_exit_code``.)
     """
     try:
         yield
@@ -269,3 +282,122 @@ def batch_exit_code(result: "recipes.BatchResult") -> int:
     if result.ok:
         return 0
     return EXIT_CANCELLED if result.cancelled else EXIT_BATCH_FAILED
+
+
+# --------------------------------------------------------------------------- #
+# --wait: first-boot status                                                   #
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class WaitTarget:
+    """A deployed VM to wait for, and what to tell the user about reaching it."""
+
+    name: str
+    #: The static address it was given, shown if the guest reported none.
+    ip: str | None = None
+    #: The account to suggest in the ``ssh`` line.
+    ssh_user: str | None = None
+
+
+def add_wait_args(parser: argparse.ArgumentParser, *, switch: bool) -> None:
+    """Add --timeout (and, for deploy-vm, --wait) to ``parser``."""
+    group = parser.add_argument_group("first-boot status")
+    if switch:
+        group.add_argument(
+            "--wait", action="store_true",
+            help="After powering on, wait for the first boot to finish and report "
+                 "pass/fail, the guest IP and an ssh line. Needs a base image baked with "
+                 "this repo's runner (re-run bake-base once). Linux only.",
+        )
+    group.add_argument(
+        "--timeout", type=int, default=DEFAULT_WAIT_TIMEOUT_MIN, metavar="MIN",
+        help="With --wait: give up on a VM's first boot after this many minutes "
+             f"(default: {DEFAULT_WAIT_TIMEOUT_MIN}).",
+    )
+
+
+def format_duration(seconds: float) -> str:
+    """``372`` -> ``6m12s``; ``45`` -> ``45s``; ``3725`` -> ``1h02m05s``."""
+    seconds = int(seconds)
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    return f"{minutes}m{secs:02d}s" if minutes else f"{secs}s"
+
+
+def wait_for_deployed(
+    log: logging.Logger,
+    connect: Callable[[], vmkit.Connection],
+    targets: Sequence[WaitTarget],
+    *,
+    timeout_min: int,
+    cancel: threading.Event | None = None,
+) -> dict[str, "recipes.FirstbootStatus"]:
+    """Wait for ``targets`` together, logging progress and one result line each.
+
+    Returns every VM's ``FirstbootStatus``; the caller turns them into an exit
+    code with ``wait_exit_code``. Library errors propagate for ``exit_on_error``.
+    """
+    by_name = {t.name: t for t in targets}
+    log.info("Waiting for first boot of %s (up to %d min)...",
+             ", ".join(by_name), timeout_min)
+
+    def on_change(name: str, status: "recipes.FirstbootStatus") -> None:
+        if status.state == "running":
+            log.info("%s: running %s", name, status.step)
+        elif status.state == "rebooting":
+            log.info("%s: first boot done, rebooting", name)
+
+    conn = connect()
+    try:
+        statuses = recipes.wait_for_firstboot(
+            conn, list(by_name), timeout=timeout_min * 60,
+            should_cancel=cancel.is_set if cancel else None, on_change=on_change,
+        )
+    finally:
+        conn.close()
+
+    width = max(len(n) for n in by_name)
+    for name, status in statuses.items():
+        for line in describe_wait(by_name[name], status, width):
+            (log.info if status.ready else log.error)("%s", line)
+    return statuses
+
+
+def describe_wait(target: WaitTarget, status: "recipes.FirstbootStatus", width: int = 0) -> list[str]:
+    """The lines to show for one VM's outcome."""
+    name = f"{target.name:<{width}}"
+    if status.ready:
+        ip = status.ip or target.ip
+        parts = [name, f"ready in {format_duration(status.elapsed)}"]
+        if ip:
+            parts.append(ip)
+            if target.ssh_user:
+                parts.append(f"ssh {target.ssh_user}@{ip}")
+        return ["  ".join(parts)]
+    headline = {
+        "failed": f"FAILED at {status.step}" if status.step else "FAILED",
+        "timeout": "TIMED OUT" + (f" at {status.step}" if status.step else ""),
+        "no-status": "NO STATUS",
+        "cancelled": "CANCELLED",
+    }.get(status.state, status.state.upper())
+    lines = [f"{name}  {headline}"]
+    if status.detail:
+        lines += [f"    {line}" for line in status.detail.splitlines()]
+    if status.state == "failed":
+        lines.append("    full log: /var/log/firstboot.log on the VM")
+    return lines
+
+
+def wait_exit_code(statuses: dict[str, "recipes.FirstbootStatus"], *, batch: bool) -> int:
+    """0 if every VM is ready. Otherwise, for a batch 8 (130 if cancelled);
+    for one VM 9 (failed), 10 (no status) or 7 (timed out)."""
+    states = {s.state for s in statuses.values()}
+    if states <= {"done"}:
+        return 0
+    if "cancelled" in states:
+        return EXIT_CANCELLED
+    if batch:
+        return EXIT_BATCH_FAILED
+    return {"failed": EXIT_FIRSTBOOT_FAILED, "no-status": EXIT_NO_STATUS}.get(
+        next(iter(states - {"done"})), EXIT_TIMEOUT)

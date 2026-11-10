@@ -20,6 +20,7 @@ import argparse
 import logging
 import shlex
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,8 @@ from vmkit.validate import validate_cpus, validate_mac, validate_memory
 import recipes
 from cli._common import (
     DEFAULT_LINUX_BACKEND,
+    WaitTarget,
+    add_wait_args,
     add_connection_args,
     arg_validator,
     batch_connector,
@@ -45,6 +48,8 @@ from cli._common import (
     resolve_password,
     setup_cli_logging,
     tag_batch_log_lines,
+    wait_exit_code,
+    wait_for_deployed,
 )
 from cli._config import (
     ACCESS_KEYS, CLONE_KEYS, NETWORK_KEYS, add_config_args, apply_config,
@@ -87,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  %(prog)s 'cbom-ha-{n}' --range 91-96 --ip '192.168.4.{n}/16' --profile k8s -j 3\n"
             "  %(prog)s web03 --profile ubuntu --ip 192.168.1.52 --install nginx,postgresql \\\n"
             "      --run 'systemctl enable --now nginx' --add-user alice --ssh-key ~/.ssh/id_ed25519.pub\n"
+            "  %(prog)s web04 --profile ubuntu --ip 192.168.1.53 --install nginx --wait\n"
             "  %(prog)s dc01 --platform windows --ip 10.0.0.10/24 --gateway 10.0.0.1 \\\n"
             "      --dns1 10.0.0.10 -s esxi.example.com -u root -b ws-2025-base\n\n"
             "Any option except NAME, --ip, --mac-address, the passwords, the first-boot\n"
@@ -224,6 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("-v", "--verbose", action="store_true",
                      help="Verbose (DEBUG) console output.")
 
+    add_wait_args(parser, switch=True)
     add_config_args(parser)
     return parser
 
@@ -404,6 +411,13 @@ class Plan:
     #: Per-VM settings for ``vmkit.clone_workflow``, minus the name and ISO.
     clone_options: dict
 
+    def ssh_user(self) -> str | None:
+        """Who the ``ssh`` line should name: the first --add-user, else --ssh-user
+        (which only has access if there are keys)."""
+        if self.users:
+            return self.users[0][0]
+        return self.args.ssh_user if self.keys else None
+
     def specs(
         self, parser: argparse.ArgumentParser, prompt: Callable[[str], str]
     ) -> list[recipes.DeploySpec]:
@@ -465,6 +479,10 @@ def plan_deploy(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Pl
         if not Path(path).is_file():
             parser.error(f"file not found: {path}")
     _check_platform(args, parser)
+    if args.wait and not args.power_on:
+        parser.error("--wait needs the VM powered on; drop --no-power-on.")
+    if args.timeout < 1:
+        parser.error("--timeout must be at least 1 minute.")
 
     targets = _targets(args, parser)
     backend = _backend(args, parser)
@@ -539,7 +557,7 @@ def main() -> None:
     targets, clone_options = plan.targets, plan.clone_options
 
     if args.range:
-        _deploy_batch(args, specs, targets, clone_options)
+        _deploy_batch(args, plan, specs, targets, clone_options)
         return
 
     (spec,) = specs
@@ -569,9 +587,42 @@ def main() -> None:
     if result.iso_path:
         log.info("Config ISO kept at %s.", result.iso_path)
 
+    if args.wait:
+        code = _wait(args, plan, password, [spec], batch=False)
+        if code:
+            sys.exit(code)
+
+
+def _wait(
+    args: argparse.Namespace,
+    plan: Plan,
+    password: str,
+    specs: list[recipes.DeploySpec],
+    *,
+    batch: bool,
+) -> int:
+    """Wait for the deployed VMs' first boot; returns the exit code (0 = all ready)."""
+    targets = [
+        WaitTarget(spec.name, spec.network.ip if spec.network.mode == "static" else None,
+                   plan.ssh_user())
+        for spec in specs
+    ]
+    cancel = threading.Event()
+    with exit_on_error(log, "Wait"):
+        try:
+            statuses = wait_for_deployed(
+                log, batch_connector(args, password), targets,
+                timeout_min=args.timeout, cancel=cancel,
+            )
+        except KeyboardInterrupt:
+            log.warning("Cancelled. The VMs keep running; first boot is unaffected.")
+            return 130
+    return wait_exit_code(statuses, batch=batch)
+
 
 def _deploy_batch(
     args: argparse.Namespace,
+    plan: Plan,
     specs: list[recipes.DeploySpec],
     targets: list[tuple[str, str | None, Path | None]],
     clone_options: dict,
@@ -608,7 +659,14 @@ def _deploy_batch(
 
     log_batch_summary(log, result, lambda r: f"MAC {r.clone.mac}"
                       + (", powering through first boot" if r.clone.powered_on else ""))
-    sys.exit(batch_exit_code(result))
+    code = batch_exit_code(result)
+    if args.wait and not result.cancelled and result.succeeded:
+        # Waiting happens after the whole batch: it must not hold -j worker slots.
+        # (Failures elsewhere in the batch don't stop us waiting for the rest.)
+        deployed = [o.item for o in result.succeeded]
+        wait_code = _wait(args, plan, password, deployed, batch=True)
+        code = code or wait_code
+    sys.exit(code)
 
 
 if __name__ == "__main__":

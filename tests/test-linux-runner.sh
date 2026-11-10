@@ -32,6 +32,7 @@ run_runner() { # $1 = case dir (has disc/), returns runner exit code
     FIRSTBOOT_SENTINEL="$dir/state/done" \
     FIRSTBOOT_WORKDIR="$dir/state/work" \
     FIRSTBOOT_NO_REBOOT=1 \
+    FIRSTBOOT_RPCTOOL="${RPCTOOL:-$TMP/no-such-rpctool}" \
         bash "$RUNNER" >/dev/null 2>&1
     local rc=$?
     set -e
@@ -164,6 +165,65 @@ printf '#!/bin/sh\ntrue\n' > "$C/disc/10-a.sh"
 rc=0; run_runner "$C" || rc=$?
 check "exit 0" "$([ $rc -eq 0 ]; echo $?)"
 check "warning logged" "$(grep -q 'WARN: manifest version 3' "$C/state/firstboot.log"; echo $?)"
+
+# ---------------------------------------------------------------------------
+# A fake vmware-rpctool that records each call's argument.
+FAKE_RPC="$TMP/fake-rpctool"
+cat > "$FAKE_RPC" <<'EOF'
+#!/bin/sh
+printf '%s\n----\n' "$1" >> "$RPC_LOG"
+EOF
+chmod +x "$FAKE_RPC"
+
+echo "case 7: success publishes running, each step, then done"
+C="$TMP/c7"; mkdir -p "$C/disc"
+cat > "$C/disc/firstboot.manifest" <<'EOF'
+{"version": 2, "scripts": ["10-a.sh", "20-b.sh"], "files": []}
+EOF
+printf '#!/bin/sh\ntrue\n' > "$C/disc/10-a.sh"
+printf '#!/bin/sh\ntrue\n' > "$C/disc/20-b.sh"
+export RPC_LOG="$C/rpc"
+rc=0; RPCTOOL="$FAKE_RPC" run_runner "$C" || rc=$?
+check "exit 0" "$([ $rc -eq 0 ]; echo $?)"
+got="$(grep -v '^----$' "$C/rpc" | tr '\n' '|')"
+want="info-set guestinfo.firstboot.status running|info-set guestinfo.firstboot.step 10-a.sh|info-set guestinfo.firstboot.step 20-b.sh|info-set guestinfo.firstboot.status done|"
+check "running -> step -> step -> done" "$([ "$got" = "$want" ]; echo $?)"
+
+echo "case 8: failure publishes failed plus the script's name and output tail"
+C="$TMP/c8"; mkdir -p "$C/disc"
+cat > "$C/disc/firstboot.manifest" <<'EOF'
+{"version": 2, "scripts": ["10-ok.sh", "50-packages.sh", "90-never.sh"], "files": []}
+EOF
+printf '#!/bin/sh\ntrue\n' > "$C/disc/10-ok.sh"
+cat > "$C/disc/50-packages.sh" <<'EOF'
+#!/bin/sh
+i=0; while [ $i -lt 40 ]; do echo "line $i"; i=$((i+1)); done
+echo "E: Unable to locate package no-such-pkg" >&2
+exit 100
+EOF
+printf '#!/bin/sh\ntouch never\n' > "$C/disc/90-never.sh"
+export RPC_LOG="$C/rpc"
+rc=0; RPCTOOL="$FAKE_RPC" run_runner "$C" || rc=$?
+check "exit 1" "$([ $rc -eq 1 ]; echo $?)"
+check "status running first" "$(head -1 "$C/rpc" | grep -q 'status running'; echo $?)"
+check "step names the failing script" "$(grep -q 'step 50-packages.sh' "$C/rpc"; echo $?)"
+check "status failed published" "$(grep -q 'status failed' "$C/rpc"; echo $?)"
+check "detail has script, code and stderr" "$(grep -A25 'detail 50-packages.sh exited with code 100' "$C/rpc" | grep -q 'no-such-pkg'; echo $?)"
+check "detail is the output tail only (line 0 dropped, line 39 kept)" "$(! grep -q 'line 0$' "$C/rpc" && grep -q 'line 39' "$C/rpc"; echo $?)"
+check "done never published" "$(! grep -q 'status done' "$C/rpc"; echo $?)"
+check "later script never ran" "$([ ! -f "$C/state/work/never" ]; echo $?)"
+
+echo "case 9: a failing or missing rpctool never fails the run"
+C="$TMP/c9"; mkdir -p "$C/disc"
+cat > "$C/disc/firstboot.manifest" <<'EOF'
+{"version": 2, "scripts": ["10-a.sh"], "files": []}
+EOF
+printf '#!/bin/sh\ntrue\n' > "$C/disc/10-a.sh"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/bad-rpctool"; chmod +x "$TMP/bad-rpctool"
+rc=0; RPCTOOL="$TMP/bad-rpctool" run_runner "$C" || rc=$?
+check "exit 0 with a failing rpctool" "$([ $rc -eq 0 ]; echo $?)"
+rc=0; run_runner "$C" || rc=$?
+check "exit 0 with no rpctool" "$([ $rc -eq 0 ]; echo $?)"
 
 # ---------------------------------------------------------------------------
 echo

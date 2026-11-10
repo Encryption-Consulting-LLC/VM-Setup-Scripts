@@ -21,10 +21,24 @@
 # on tmpfs): a script that needs a payload to persist must install it (copy it
 # to its final location) during first boot.
 #
+# Progress is also published to the host as guestinfo variables, through
+# vmware-rpctool (open-vm-tools), so a deployer can wait for the first boot and
+# learn how it went without logging in:
+#   guestinfo.firstboot.status  running | failed | done
+#   guestinfo.firstboot.step    the script being run (or last run)
+#   guestinfo.firstboot.detail  on failure: which script and the tail (~20 lines,
+#                               at most 2 KB) of its output
+# They are non-persistent: they live in the VM's VMX process, so they survive
+# this run's reboot but are dropped at power-off, and a clone never inherits the
+# status its base reported. Publishing never fails the run; with no
+# vmware-rpctool (e.g. not on VMware) it does nothing. A base image has to be
+# re-baked to carry this runner before its clones report status.
+#
 # The FIRSTBOOT_* environment overrides below exist for unit tests only; the
 # defaults are production behavior. FIRSTBOOT_MANIFEST_DIR uses a directory as
 # the disc root instead of scanning/mounting CD devices. FIRSTBOOT_NO_REBOOT=1
-# skips the final service-disable and reboot.
+# skips the final service-disable and reboot. FIRSTBOOT_RPCTOOL replaces the
+# vmware-rpctool binary.
 
 # NB: intentionally no `set -e` -- failures are handled explicitly so the runner
 # controls whether a reboot happens.
@@ -35,12 +49,21 @@ ERRLOG=${FIRSTBOOT_ERRLOG:-/var/log/firstboot-error.log}
 SENTINEL=${FIRSTBOOT_SENTINEL:-/var/lib/firstboot/done}
 MOUNTPOINT=${FIRSTBOOT_MOUNTPOINT:-/run/firstboot-cd}
 WORKDIR=${FIRSTBOOT_WORKDIR:-/run/firstboot-scripts}
+RPCTOOL=${FIRSTBOOT_RPCTOOL:-vmware-rpctool}
 MANIFEST_NAME=firstboot.manifest
 
 mounted_dev=""
 
 log()  { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG"; }
+# publish KEY VALUE: tell the host (guestinfo.firstboot.KEY). Best effort.
+publish() {
+    command -v "$RPCTOOL" >/dev/null 2>&1 || return 0
+    "$RPCTOOL" "info-set guestinfo.firstboot.$1 $2" >/dev/null 2>&1 || true
+}
+# fail MESSAGE [DETAIL]: DETAIL (default MESSAGE) is what the host is told.
 fail() {
+    publish status failed
+    publish detail "${2:-$1}"
     log "ERROR: $1"
     printf '%s  ERROR: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" > "$ERRLOG"
     log "Machine NOT rebooted. See $ERRLOG."
@@ -50,6 +73,7 @@ fail() {
 
 mkdir -p "$(dirname "$SENTINEL")"
 log "===== firstboot runner starting (as $(id -un) on $(hostname)) ====="
+publish status running
 
 # -- 1. Locate the config disc by its firstboot.manifest marker --------------
 disc_root=""
@@ -131,6 +155,7 @@ for name in "${scripts[@]}"; do
     chmod +x "$dst"
 
     log "----- Running '$name' -----"
+    publish step "$name"
     if bash "$dst" >"$dst.out" 2>"$dst.err"; then
         while IFS= read -r line; do [ -n "$line" ] && log "  [out] $line"; done < "$dst.out"
         log "----- '$name' completed (exit 0) -----"
@@ -138,7 +163,9 @@ for name in "${scripts[@]}"; do
         rc=$?
         while IFS= read -r line; do [ -n "$line" ] && log "  [out] $line"; done < "$dst.out"
         while IFS= read -r line; do [ -n "$line" ] && log "  [err] $line"; done < "$dst.err"
-        fail "Script '$name' exited with code $rc. Aborting first-boot run -- NOT rebooting."
+        tail_out="$({ cat "$dst.out"; cat "$dst.err"; } | tail -n 20 | tail -c 2048)"
+        fail "Script '$name' exited with code $rc. Aborting first-boot run -- NOT rebooting." \
+             "$name exited with code $rc"$'\n'"$tail_out"
     fi
 done
 log "All ${#scripts[@]} script(s) completed successfully."
@@ -148,6 +175,7 @@ log "All ${#scripts[@]} script(s) completed successfully."
 # reboot is needed -- one reboot lands the VM in a clean steady state.
 [ -n "$mounted_dev" ] && umount "$MOUNTPOINT" 2>/dev/null || true
 touch "$SENTINEL"                                  # ConditionPathExists guard
+publish status done
 if [ "${FIRSTBOOT_NO_REBOOT:-0}" = "1" ]; then
     log "FIRSTBOOT_NO_REBOOT=1 -- skipping service disable and reboot."
     exit 0

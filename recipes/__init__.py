@@ -9,6 +9,7 @@ libraries: parameters in, results or exceptions out, no prompting, printing or
                              scripts -> config ISO -> clone
     install(conn, name=..., installer=..., seed=...)  autoinstall a -base-pre VM from scratch
     deploy_batch(connect, specs, ...) / update_batch(connect, names, ...)  many VMs, -j at a time
+    wait_for_firstboot(conn, names, ...)  poll deployed VMs' first-boot status (guestinfo)
     bake(conn, name=..., pre=..., setup_dir=...)  generalize a -base-pre clone into a base
 """
 
@@ -52,6 +53,7 @@ from recipes._setup import (
     validate_setup,
 )
 from recipes._update import update_batch
+from recipes._wait import FirstbootStatus, wait_for_firstboot
 from recipes._install import (
     DEFAULT_DISK_GB,
     DEFAULT_GUEST_OS as DEFAULT_INSTALL_GUEST_OS,
@@ -95,6 +97,7 @@ __all__ = [
     "BakeTimeoutError",
     "DeployResult",
     "DeploySpec",
+    "FirstbootStatus",
     "InstallResult",
     "InstallTimeoutError",
     "PowerOffTimeoutError",
@@ -111,5 +114,6 @@ __all__ = [
     "render_scripts",
     "render_setup_scripts",
     "validate_setup",
+    "wait_for_firstboot",
     "wait_for_power_off",
 ]
