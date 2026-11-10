@@ -5,7 +5,8 @@ configgen), so the workflows that chain them live here. Same contract as the
 libraries: parameters in, results or exceptions out, no prompting, printing or
 ``sys.exit`` — the CLIs (deploy-vm, bake-base) and a future API share them.
 
-    deploy(conn, spec, ...)  hostname + network (+ password) scripts -> config ISO -> clone
+    deploy(conn, spec, ...)  hostname + network (+ password, users, packages, commands)
+                             scripts -> config ISO -> clone
     install(conn, name=..., installer=..., seed=...)  autoinstall a -base-pre VM from scratch
     deploy_batch(connect, specs, ...) / update_batch(connect, names, ...)  many VMs, -j at a time
     bake(conn, name=..., pre=..., setup_dir=...)  generalize a -base-pre clone into a base
@@ -39,7 +40,16 @@ from recipes._deploy import (
     deploy,
     deploy_batch,
     preflight_deploy_batch,
+    render_script_phases,
     render_scripts,
+)
+from recipes._setup import (
+    SetupSpec,
+    UserSpec,
+    build_setup,
+    read_ssh_keys,
+    render_setup_scripts,
+    validate_setup,
 )
 from recipes._update import update_batch
 from recipes._install import (
@@ -79,6 +89,8 @@ __all__ = [
     "RUNNER_SCRIPT",
     "SCRIPT_SUFFIX",
     "SETUP_SCRIPT",
+    "SetupSpec",
+    "UserSpec",
     "BakeResult",
     "BakeTimeoutError",
     "DeployResult",
@@ -91,8 +103,13 @@ __all__ = [
     "bake",
     "build_bake_iso",
     "build_deploy_iso",
+    "build_setup",
     "deploy",
     "install",
+    "read_ssh_keys",
+    "render_script_phases",
     "render_scripts",
+    "render_setup_scripts",
+    "validate_setup",
     "wait_for_power_off",
 ]

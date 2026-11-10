@@ -19,6 +19,7 @@ from configgen import NetworkConfig
 from isokit import Entry, IsoContents, build_config_iso
 
 from recipes._batch import DEFAULT_JOBS, BatchResult, Outcome, run_batch
+from recipes._setup import SetupSpec, render_setup_scripts
 from recipes.errors import BatchPreflightError
 
 log = logging.getLogger("recipes.deploy")
@@ -35,6 +36,7 @@ class DeploySpec:
     ``(username, new_password)`` pairs to reset on first boot. ``scripts`` run
     after the generated ones, in order; ``files`` are staged, never executed.
     Both take isokit entries: a ``Path`` or a ``(disc_name, source)`` pair.
+    ``setup`` adds users, packages and commands (Linux only): see ``SetupSpec``.
     """
 
     name: str
@@ -44,6 +46,7 @@ class DeploySpec:
     accounts: tuple[tuple[str, str], ...] = ()
     scripts: tuple[Entry, ...] = field(default=())
     files: tuple[Entry, ...] = field(default=())
+    setup: SetupSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -54,29 +57,45 @@ class DeployResult:
     iso_path: Path | None
 
 
-def render_scripts(spec: DeploySpec) -> list[tuple[str, str]]:
-    """Render the generated first-boot scripts as ``(disc_name, text)`` pairs.
+def render_script_phases(spec: DeploySpec) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """The generated scripts as ``(before, after)`` the caller's own ``spec.scripts``.
 
-    Names match what the single-purpose CLIs write (10-hostname, 20-network,
-    30-password-<user>). Raises ``configgen.ValidationError`` on bad input.
+    ``before`` is 10-hostname, 20-network, 30-password-<user>, 40-users,
+    50-packages; ``after`` is 90-run. Commands run last so they can use whatever
+    the caller's scripts set up, and users come early so a failed install can be
+    debugged over ssh. Raises ``configgen.ValidationError`` on bad input.
     """
     hostname = configgen.render_hostname(spec.platform, spec.name)  # validates platform too
     suffix = SCRIPT_SUFFIX[spec.platform]
     network = configgen.render_network(spec.platform, spec.network, spec.backend)
-    scripts = [(f"10-hostname{suffix}", hostname), (f"20-network{suffix}", network)]
+    before = [(f"10-hostname{suffix}", hostname), (f"20-network{suffix}", network)]
     for username, password in spec.accounts:
-        scripts.append(
+        before.append(
             (f"30-password-{username}{suffix}",
              configgen.render_password(spec.platform, username, password))
         )
-    return scripts
+    setup_before, setup_after = render_setup_scripts(spec.platform, spec.setup)
+    return before + setup_before, setup_after
+
+
+def render_scripts(spec: DeploySpec) -> list[tuple[str, str]]:
+    """Render every generated first-boot script as ``(disc_name, text)`` pairs.
+
+    Names match what the single-purpose CLIs write (10-hostname, 20-network,
+    30-password-<user>), then 40-users, 50-packages and 90-run when ``spec.setup``
+    asks for them. On the disc ``spec.scripts`` sit between 50 and 90; see
+    ``render_script_phases``. Raises ``configgen.ValidationError`` on bad input.
+    """
+    before, after = render_script_phases(spec)
+    return before + after
 
 
 def build_deploy_iso(spec: DeploySpec, output_path: Path) -> IsoContents:
     """Write the VM's config ISO to ``output_path``. Raises configgen / isokit errors."""
+    before, after = render_script_phases(spec)
     return build_config_iso(
         Path(output_path),
-        scripts=[*render_scripts(spec), *spec.scripts],
+        scripts=[*before, *spec.scripts, *after],
         files=list(spec.files),
         volume_id=spec.name[:32],
     )

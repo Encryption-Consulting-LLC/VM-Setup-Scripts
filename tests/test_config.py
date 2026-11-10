@@ -167,3 +167,66 @@ def test_parser_without_config_args_is_untouched(config):
     parser.add_argument("--server")
     apply_config(parser, CONNECTION_KEYS, [])
     assert parser.parse_args([]).server == "esxi.example.com"
+
+
+# --------------------------------------------------------------------------- #
+# Repeatable options: ssh-key takes a string or a list                        #
+# --------------------------------------------------------------------------- #
+KEY_A = "ssh-ed25519 AAAA a@x"
+KEY_B = "ssh-rsa BBBB b@x"
+
+
+def deploy_args(tmp_path, monkeypatch, body, argv):
+    path = tmp_path / "keys.toml"
+    path.write_text(body)
+    monkeypatch.setenv("VMSETUP_CONFIG", str(path))
+    monkeypatch.delenv("VMSETUP_PROFILE", raising=False)
+    parser = deploy_vm.build_parser()
+    return deploy_vm.parse_args(parser, argv)
+
+
+def test_ssh_key_list_from_config_and_flags_append(tmp_path, monkeypatch):
+    body = f'[defaults]\nserver = "s"\nuser = "u"\nplatform = "linux"\nssh-key = ["{KEY_A}", "{KEY_B}"]\nssh-user = "ubuntu"\n'
+    args = deploy_args(tmp_path, monkeypatch, body, ["web01", "--dhcp", "--ssh-key", "/k.pub"])
+    assert args.ssh_key == [KEY_A, KEY_B, "/k.pub"]
+    assert args.ssh_user == "ubuntu"
+
+
+def test_ssh_key_single_string_is_a_one_item_list(tmp_path, monkeypatch):
+    body = f'[defaults]\nserver = "s"\nuser = "u"\nplatform = "linux"\nssh-key = "{KEY_A}"\n'
+    assert deploy_args(tmp_path, monkeypatch, body, ["web01", "--dhcp"]).ssh_key == [KEY_A]
+
+
+def test_defaults_do_not_leak_between_parses(tmp_path, monkeypatch):
+    body = f'[defaults]\nserver = "s"\nuser = "u"\nplatform = "linux"\nssh-key = "{KEY_A}"\n'
+    first = deploy_args(tmp_path, monkeypatch, body, ["web01", "--dhcp", "--ssh-key", "x"])
+    second = deploy_args(tmp_path, monkeypatch, body, ["web01", "--dhcp"])
+    assert first.ssh_key == [KEY_A, "x"] and second.ssh_key == [KEY_A]
+
+
+def test_ssh_key_list_must_hold_strings(tmp_path, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        deploy_args(tmp_path, monkeypatch, "[defaults]\nssh-key = [[1]]\n", ["web01"])
+    assert "expected a single string" in capsys.readouterr().err
+
+
+def test_a_list_is_still_refused_for_a_scalar_option(tmp_path, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        deploy_args(tmp_path, monkeypatch, '[defaults]\nbase = ["a", "b"]\n', ["web01"])
+    assert "expected a single string" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("key", ["install", "run", "add-user"])
+def test_per_vm_content_is_not_a_config_key(tmp_path, key):
+    path = tmp_path / "c.toml"
+    path.write_text(f'[defaults]\n{key} = "x"\n')
+    with pytest.raises(ConfigError, match=f"unknown key '{key}'"):
+        load_settings(paths=[path])
+
+
+def test_windows_ignores_the_shared_ssh_key(tmp_path, monkeypatch):
+    body = (f'[defaults]\nserver = "s"\nuser = "u"\nssh-key = "{KEY_A}"\nssh-user = "ubuntu"\n'
+            '[profile.win]\nplatform = "windows"\n')
+    args = deploy_args(tmp_path, monkeypatch, body, ["dc01", "--dhcp", "--profile", "win"])
+    deploy_vm._check_platform(args, deploy_vm.build_parser())  # no error
+    assert args.ssh_key == [] and args.ssh_user is None

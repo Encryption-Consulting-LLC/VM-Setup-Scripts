@@ -53,7 +53,11 @@ INSTALL_KEYS = CONNECTION_KEYS | {
 NETWORK_KEYS = frozenset(
     {"platform", "backend", "dhcp", "prefix", "gateway", "dns1", "dns2", "dns_suffix"}
 )
-KNOWN_KEYS = CLONE_KEYS | NETWORK_KEYS | INSTALL_KEYS
+#: Who may log in on every VM: public keys (a string or a list) and the image
+#: account that gets them (deploy-vm). install/run/add-user are per VM, so they
+#: are not here; a stack file (deploy-stack) holds those.
+ACCESS_KEYS = frozenset({"ssh_key", "ssh_user"})
+KNOWN_KEYS = CLONE_KEYS | NETWORK_KEYS | INSTALL_KEYS | ACCESS_KEYS
 
 _SECRET_KEYS = frozenset({"password"})
 
@@ -174,7 +178,18 @@ def add_config_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _coerce(action: argparse.Action, value: Any, where: str) -> Any:
-    """Validate a config value the way argparse would validate the flag."""
+    """Validate a config value the way argparse would validate the flag.
+
+    A repeatable option (``action="append"``) takes a TOML list, or a single
+    value as a one-item list, and each item is validated like one flag.
+    """
+    if isinstance(action, argparse._AppendAction):
+        items = value if isinstance(value, list) else [value]
+        return [_coerce_one(action, item, where) for item in items]
+    return _coerce_one(action, value, where)
+
+
+def _coerce_one(action: argparse.Action, value: Any, where: str) -> Any:
     if action.nargs == 0:  # store_true / BooleanOptionalAction
         if not isinstance(value, bool):
             raise ConfigError(f"{where}: expected true or false, got {value!r}.")

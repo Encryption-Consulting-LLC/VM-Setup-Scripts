@@ -5,6 +5,9 @@ Thin CLI over ``recipes.deploy``. Equivalent to running gen-hostname,
 gen-network, (gen-password,) pack-iso and clone-vm in turn, but the scripts are
 rendered in memory and the ISO lives in a temp directory unless --keep-iso is
 given. --dry-run prints those equivalent commands instead of running anything.
+--install, --run, --add-user and --ssh-key add users, packages and commands to
+the first boot (Linux); they have no single-step command, so --dry-run prints
+the scripts they render to.
 
 Settings that do not change from VM to VM (ESXi host, base, gateway, DNS, ...)
 belong in a config profile; see cli/_config.py or the README.
@@ -17,6 +20,8 @@ import argparse
 import logging
 import shlex
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import configgen
@@ -36,16 +41,26 @@ from cli._common import (
     exit_on_error,
     log_batch_summary,
     parse_accounts,
-    resolve_accounts,
+    prompt_new_password,
     resolve_password,
     setup_cli_logging,
     tag_batch_log_lines,
 )
-from cli._config import CLONE_KEYS, NETWORK_KEYS, add_config_args, apply_config
+from cli._config import (
+    ACCESS_KEYS, CLONE_KEYS, NETWORK_KEYS, add_config_args, apply_config,
+)
 
 log = logging.getLogger("deploy-vm")
 
 DEFAULT_BASE = "ws-2025-base"
+
+#: Config keys deploy-vm reads.
+CONFIG_KEYS = CLONE_KEYS | NETWORK_KEYS | ACCESS_KEYS
+
+
+def _csv(value: str) -> list[str]:
+    """``a,b`` -> ``["a", "b"]``; blanks are dropped."""
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 def _ip_or_cidr(value: str) -> tuple[str, int | None]:
@@ -70,10 +85,13 @@ def build_parser() -> argparse.ArgumentParser:
             "  %(prog)s web01 --profile ubuntu --ip 192.168.1.50/24 --reset-password root\n"
             "  %(prog)s web02 --profile ubuntu --dhcp --dry-run\n"
             "  %(prog)s 'cbom-ha-{n}' --range 91-96 --ip '192.168.4.{n}/16' --profile k8s -j 3\n"
+            "  %(prog)s web03 --profile ubuntu --ip 192.168.1.52 --install nginx,postgresql \\\n"
+            "      --run 'systemctl enable --now nginx' --add-user alice --ssh-key ~/.ssh/id_ed25519.pub\n"
             "  %(prog)s dc01 --platform windows --ip 10.0.0.10/24 --gateway 10.0.0.1 \\\n"
             "      --dns1 10.0.0.10 -s esxi.example.com -u root -b ws-2025-base\n\n"
-            "Any option except NAME, --ip, --mac-address, the passwords and the\n"
-            "on/off switches can come from a config profile; a flag overrides it."
+            "Any option except NAME, --ip, --mac-address, the passwords, the first-boot\n"
+            "content (--install, --run, --add-user) and the on/off switches can come\n"
+            "from a config profile; a flag overrides it. --ssh-key and --ssh-user can too."
         ),
     )
     parser.add_argument(
@@ -123,6 +141,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--reset-password", type=arg_validator(parse_accounts), metavar="USER[:PASS][,...]",
         help="Reset these local accounts' passwords on first boot (as gen-password -u). "
              "A bare USER is prompted for. Passwords are stored in plain text on the ISO.",
+    )
+    extra.add_argument(
+        "--install", action="append", default=[], type=_csv, metavar="PKG[,PKG...]",
+        help="apt package(s) to install on first boot, as 50-packages.sh (Linux; repeatable). "
+             "PKG=VERSION and PKG/RELEASE work.",
+    )
+    extra.add_argument(
+        "--run", action="append", default=[], metavar="CMD",
+        help="Shell command to run as root on first boot, as 90-run.sh, after every other "
+             "script (Linux; repeatable, run in order in one shell).",
+    )
+    extra.add_argument(
+        "--add-user", action="append", default=[], type=arg_validator(parse_accounts),
+        metavar="USER[:PASS][,...]",
+        help="Create these accounts in the sudo group, as 40-users.sh (Linux; repeatable). "
+             "A bare USER with an --ssh-key is key-only with passwordless sudo; without "
+             "a key it is prompted for. An existing account is only added to sudo.",
+    )
+    extra.add_argument(
+        "--ssh-key", action="append", default=[], metavar="FILE|KEY",
+        help="SSH public key (a file, or the key itself) to authorize for every --add-user "
+             "and for --ssh-user (Linux; repeatable). Also a config key, one or a list.",
+    )
+    extra.add_argument(
+        "--ssh-user", metavar="USER",
+        help="An account that already exists on the image and also gets the --ssh-key "
+             "keys (e.g. the one the base was installed with). Also a config key.",
     )
     extra.add_argument(
         "--script", action="append", default=[], metavar="FILE",
@@ -251,7 +296,11 @@ def _equivalent_commands(
         cmds.append(["gen-password", "--platform", plat, "-u", user, "-o", out])
         scripts.append(out)
 
-    pack = ["pack-iso", *scripts, *args.script]
+    # 40-users / 50-packages / 90-run have no single-step command; the dry run
+    # prints them. On the disc the caller's scripts sit between 50 and 90.
+    before, after = recipes.render_script_phases(spec)
+    scripts += [name for name, _ in before[len(scripts):]]
+    pack = ["pack-iso", *scripts, *args.script, *(name for name, _ in after)]
     for payload in args.payload:
         pack += ["--file", payload]
     cmds.append(pack + ["-o", iso])
@@ -315,6 +364,8 @@ def _spec(
     ip_text: str | None,
     backend: str | None,
     accounts: tuple[tuple[str, str], ...],
+    users: list[tuple[str, str | None]],
+    keys: tuple[str, ...],
 ) -> recipes.DeploySpec:
     """Validate one VM's name and address and build its spec."""
     try:
@@ -327,27 +378,110 @@ def _spec(
         backend=backend, accounts=accounts,
         scripts=tuple(Path(p) for p in args.script),
         files=tuple(Path(p) for p in args.payload),
+        setup=_setup(args, users, keys),
     )
 
 
-def main() -> None:
-    parser = build_parser()
-    from_config = apply_config(parser, CLONE_KEYS | NETWORK_KEYS)
-    args = parser.parse_args()
-    args.from_config = {k for k, v in from_config.items() if getattr(args, k) == v}
+@dataclass
+class Plan:
+    """What the arguments ask for, validated, before any prompt or connection.
 
+    Shared by deploy-vm and deploy-stack so both validate a VM the same way.
+    ``previews`` are the specs with placeholder passwords, enough to render and
+    print; ``specs`` builds the real ones once passwords are known.
+    """
+
+    args: argparse.Namespace
+    #: ``(name, ip_text, keep_iso)`` per VM: one, or one per --range number.
+    targets: list[tuple[str, str | None, Path | None]]
+    backend: str | None
+    #: ``--reset-password`` accounts; ``None`` means prompt.
+    reset: list[tuple[str, str | None]]
+    #: ``--add-user`` accounts; ``None`` means key-only, or prompt if there is no key.
+    users: list[tuple[str, str | None]]
+    keys: tuple[str, ...]
+    previews: list[recipes.DeploySpec]
+    #: Per-VM settings for ``vmkit.clone_workflow``, minus the name and ISO.
+    clone_options: dict
+
+    def specs(
+        self, parser: argparse.ArgumentParser, prompt: Callable[[str], str]
+    ) -> list[recipes.DeploySpec]:
+        """The real specs: bare passwords are filled in by ``prompt(username)``."""
+        reset = tuple((user, pw if pw is not None else prompt(user)) for user, pw in self.reset)
+        users = [(user, pw if pw is not None or self.keys else prompt(user))
+                 for user, pw in self.users]
+        return [
+            _spec(self.args, parser, name, ip, self.backend, reset, users, self.keys)
+            for name, ip, _ in self.targets
+        ]
+
+
+def parse_args(
+    parser: argparse.ArgumentParser, argv: list[str] | None = None
+) -> argparse.Namespace:
+    """Apply the config file, parse ``argv``, and note which values came from the config."""
+    from_config = apply_config(parser, CONFIG_KEYS, argv)
+    args = parser.parse_args(argv)
+    args.from_config = {k for k, v in from_config.items() if getattr(args, k) == v}
+    return args
+
+
+def _check_platform(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Refuse Linux-only features on Windows, naming the flag."""
+    if args.platform != "windows":
+        return
+    for flag, given in (("--install", args.install), ("--run", args.run),
+                        ("--add-user", args.add_user), ("--wait", getattr(args, "wait", False))):
+        if given:
+            parser.error(f"{flag} is Linux-only (a Windows VM has no apt or sudo); "
+                         "use --script for a PowerShell script.")
+    # A key or ssh-user from a shared config is not the user's request: skip it.
+    for flag, key, given in (("--ssh-key", "ssh_key", args.ssh_key),
+                             ("--ssh-user", "ssh_user", args.ssh_user)):
+        if given and key not in args.from_config:
+            parser.error(f"{flag} is Linux-only (a Windows VM has no sshd to authorize keys for).")
+    args.ssh_key, args.ssh_user = [], None
+
+
+def _setup(
+    args: argparse.Namespace,
+    users: list[tuple[str, str | None]],
+    keys: tuple[str, ...],
+) -> recipes.SetupSpec | None:
+    return recipes.build_setup(
+        packages=[pkg for group in args.install for pkg in group], run=args.run,
+        users=users, ssh_keys=keys, ssh_user=args.ssh_user,
+    )
+
+
+def plan_deploy(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Plan:
+    """Validate everything renderable and work out the VMs to deploy.
+
+    Exits via ``parser.error`` on a bad combination. Passwords are checked as
+    they are parsed or prompted for, so a placeholder stands in here.
+    """
     for path in [*args.script, *args.payload]:
         if not Path(path).is_file():
             parser.error(f"file not found: {path}")
+    _check_platform(args, parser)
 
     targets = _targets(args, parser)
     backend = _backend(args, parser)
-    accounts = args.reset_password or []
+    reset = args.reset_password or []
+    users = [pair for group in args.add_user for pair in group]
+    dupes = sorted({u for u, _ in users if [n for n, _ in users].count(u) > 1})
+    if dupes:
+        parser.error(f"--add-user names {', '.join(dupes)} more than once.")
+    try:
+        keys = recipes.read_ssh_keys(args.ssh_key)
+    except ValidationError as exc:
+        parser.error(str(exc))
 
-    # Validate everything renderable before prompting or connecting. Passwords
-    # are checked as they are parsed or prompted for, so a placeholder stands in.
-    placeholder_accounts = tuple((user, "placeholder") for user, _ in accounts)
-    previews = [_spec(args, parser, name, ip, backend, placeholder_accounts)
+    placeholder_reset = tuple((user, "placeholder") for user, _ in reset)
+    placeholder_users = [(user, "placeholder" if pw is not None or not keys else None)
+                         for user, pw in users]
+    previews = [_spec(args, parser, name, ip, backend, placeholder_reset, placeholder_users, keys)
                 for name, ip, _ in targets]
     for preview in previews:
         try:
@@ -355,30 +489,54 @@ def main() -> None:
         except ValidationError as exc:
             parser.error(f"{preview.name}: {exc}" if args.range else str(exc))
 
-    if args.dry_run:
-        usernames = [user for user, _ in accounts]
-        if args.range:
-            print(f"Dry run: deploy {len(targets)} VMs from base '{args.base}' on "
-                  f"{args.server}, {min(args.jobs, len(targets))} at a time. Each is "
-                  "equivalent to:")
-        for preview, (_, _, keep_iso) in zip(previews, targets):
-            if args.range:
-                print(f"\n  # {preview.name}")
-            else:
-                print(f"Dry run: deploy '{preview.name}' from base '{args.base}' on "
-                      f"{args.server}.")
-                print("Equivalent commands:")
-            for cmd in _equivalent_commands(args, preview, usernames, keep_iso):
-                print("  " + shlex.join(cmd))
-        return
-
-    resolved = tuple(resolve_accounts(accounts, parser))
-    specs = [_spec(args, parser, name, ip, backend, resolved) for name, ip, _ in targets]
     clone_options = dict(
         base=args.base, datastore=args.datastore, cpus=args.cpus, mem_mb=args.ram,
         guest_os=args.guest_os, network=args.network, max_usage_pct=args.max_usage,
         skip_disk_check=args.skip_disk_check, power_on=args.power_on,
     )
+    return Plan(args, targets, backend, reset, users, keys, previews, clone_options)
+
+
+def _print_dry_run(args: argparse.Namespace, plan: Plan) -> None:
+    usernames = [user for user, _ in plan.reset]
+    if args.range:
+        print(f"Dry run: deploy {len(plan.targets)} VMs from base '{args.base}' on "
+              f"{args.server}, {min(args.jobs, len(plan.targets))} at a time. Each is "
+              "equivalent to:")
+    for preview, (_, _, keep_iso) in zip(plan.previews, plan.targets):
+        if args.range:
+            print(f"\n  # {preview.name}")
+        else:
+            print(f"Dry run: deploy '{preview.name}' from base '{args.base}' on "
+                  f"{args.server}.")
+            print("Equivalent commands:")
+        for cmd in _equivalent_commands(args, preview, usernames, keep_iso):
+            print("  " + shlex.join(cmd))
+        print_setup_scripts(preview)
+
+
+def print_setup_scripts(spec: recipes.DeploySpec) -> None:
+    """Print the 40/50/90 scripts a dry run would pack (they have no single-step command)."""
+    before, after = recipes.render_script_phases(spec)
+    for name, text in [*before, *after]:
+        if name.startswith(("10-", "20-", "30-")):
+            continue
+        print(f"  # --- {name} ---")
+        print("".join(f"  {line}\n" if line.strip() else "\n" for line in text.splitlines()),
+              end="")
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parse_args(parser)
+    plan = plan_deploy(args, parser)
+
+    if args.dry_run:
+        _print_dry_run(args, plan)
+        return
+
+    specs = plan.specs(parser, lambda user: prompt_new_password(user, parser))
+    targets, clone_options = plan.targets, plan.clone_options
 
     if args.range:
         _deploy_batch(args, specs, targets, clone_options)
@@ -392,9 +550,9 @@ def main() -> None:
              spec.name, args.base, args.datastore, args.network)
     if cfg.mode == "static":
         log.info("Guest network: %s/%s via %s (%s)", cfg.ip, cfg.prefix, cfg.gateway,
-                 backend or args.platform)
+                 plan.backend or args.platform)
     else:
-        log.info("Guest network: DHCP (%s)", backend or args.platform)
+        log.info("Guest network: DHCP (%s)", plan.backend or args.platform)
     log.info("=" * 60)
 
     password = resolve_password(args)
