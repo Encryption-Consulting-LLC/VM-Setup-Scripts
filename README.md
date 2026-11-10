@@ -46,6 +46,67 @@ uv pip install -e ../vmkit       # overrides the git-pinned vmkit until the next
 
 ## Quick start
 
+### Spin up a VM with apps
+
+One command makes a VM, installs packages, runs commands, creates a user with your
+SSH key, and tells you whether it worked:
+
+```sh
+deploy-vm web01 --profile ubuntu --ip 192.168.1.50 --install nginx,postgresql \
+    --run 'systemctl enable --now nginx' --add-user alice \
+    --ssh-key ~/.ssh/id_ed25519.pub --wait
+# web01  ready in 6m12s  192.168.1.50  ssh alice@192.168.1.50
+```
+
+- `--install PKG[,PKG...]` runs one `apt-get install`; `--run CMD` runs shell
+  commands as root, in order, in one shell, after everything else; `--add-user USER[:PASS]`
+  creates an account in the `sudo` group. All three repeat. They are Linux-only (an error
+  with `--platform windows`; `--script` works on both).
+- A bare `--add-user alice` with an `--ssh-key` is key-only, with passwordless sudo.
+  Without a key it prompts for a password. `--ssh-user USER` also authorizes the keys
+  for an account the image already has (e.g. the install user). `--ssh-key` takes a
+  public-key file or the key itself, and `ssh-key` / `ssh-user` can live in your
+  [config](#config-file) so your key is on every VM.
+- `--wait` polls the first boot the runner reports and ends with a line per VM: `ready`
+  with the guest IP and an `ssh` command, or `FAILED at 50-packages.sh` with the end of
+  that script's output. `--timeout MIN` (default 30) bounds it. Exit codes are listed
+  [below](#clis). It needs a base baked with this repo's current runner: **re-run
+  `bake-base` once**. Against an older base it ends `NO STATUS ... re-bake the base`.
+- `--dry-run` also prints the generated `40-users.sh`, `50-packages.sh` and `90-run.sh`.
+
+A whole lab is one file, [`stack.example.toml`](stack.example.toml):
+
+```toml
+profile = "ubuntu"
+wait = true
+install = ["curl"]              # every VM
+ssh-key = ["~/.ssh/id_ed25519.pub"]
+add-user = ["alice"]
+
+[vm.web01]
+ip = "192.168.1.50"
+install = ["nginx"]             # curl + nginx
+
+[vm."k8s-{n}"]
+range = "61-63"
+ip = "192.168.1.{n}"
+```
+
+```sh
+deploy-stack lab.toml --dry-run      # every VM's settings and equivalent commands
+deploy-stack lab.toml                # check the whole stack, deploy -j at a time, wait
+deploy-stack lab.toml --only web01   # a subset
+```
+
+A VM's keys are `deploy-vm`'s long options, and each is validated by `deploy-vm` itself.
+List keys (`install run script file add-user ssh-key reset-password`) add up across
+the top level and the VM; any other key is overridden by the VM's. `script`, `file` and
+`ssh-key` paths are relative to the file. The stack is checked as one batch (see
+[Many VMs at once](#many-vms-at-once)); `--wait`, `--timeout`, `-j` and `--profile`
+override the file's `wait`, `timeout`, `jobs` and `profile`.
+
+### Everything else
+
 Put the settings that don't change between VMs in a config file once
 (see [Config file](#config-file)):
 
@@ -65,7 +126,7 @@ deploy-vm web03 --profile ubuntu --ip 192.168.1.52 --dry-run   # show the long-f
 deploy-vm 'web-{n}' --range 61-66 --ip '192.168.1.{n}' --profile ubuntu -j 3   # six VMs, 3 at a time
 ```
 
-`deploy-vm` does steps 2–4 below in one go; `install-base` and `bake-base` do
+`deploy-vm` does steps 2–4 below in one go (`deploy-stack` does it for a file of VMs); `install-base` and `bake-base` do
 steps 1 and 2 of [Building the Linux base unattended](#building-the-linux-base-unattended).
 With `--dry-run`, `deploy-vm` and `bake-base` print the single-step commands they
 stand for, `install-base` prints what it would create; none of them change anything.
@@ -112,7 +173,11 @@ The single-step commands remain for anything the shortcuts don't cover.
 5. **First boot:** the configuration flow finds the config ISO by its `firstboot.manifest`, stages any
    payload files a v2 manifest lists (`pack-iso --file`; scripts reach them via
    `$FIRSTBOOT_FILES_DIR`), runs the scripts in order (hostname, network, ...), then reboots
-   once. On Windows, `SetupComplete.cmd` schedules that reboot only after the runner
+   once. `deploy-vm` orders them `10-hostname`, `20-network`, `30-password-*`, `40-users`,
+   `50-packages`, your `--script` files, `90-run`: users come early so a failed install can
+   be debugged over ssh, and commands come last so they can use what the scripts set up.
+   On Linux the runner also publishes its progress (running, the current script, done or
+   the failure) to the host as `guestinfo.firstboot.*` variables, which `--wait` reads. On Windows, `SetupComplete.cmd` schedules that reboot only after the runner
    succeeds, then removes the transient runner, payload, and script files. A failed run
    retains those artifacts and does not reboot.
 
@@ -122,7 +187,7 @@ Steps 2–4 in one command: `deploy-vm web01 --platform linux --ip 192.168.1.50/
 `gen-password`), `--script FILE` for extra first-boot scripts run after the generated
 ones, `--file FILE` for payloads, `--keep-iso FILE` to save the ISO, and `--no-power-on`.
 
-Tests (no VM needed): `uv run pytest` (config and recipes),
+Tests (no VM needed): `uv run pytest` (config, recipes, stacks and `--wait`, all against fakes),
 `pwsh -NoProfile -Command "Invoke-Pester -Path tests/FirstBoot.Tests.ps1"`
 and `tests/test-linux-runner.sh` (runners).
 
@@ -234,6 +299,10 @@ update-vm -n 'cbom-ha-{n}' --range 91-96 -c 4 -r 8192 --remove-iso -o -j 6
   worker; one password prompt. Console lines are prefixed with the VM's name.
 - Ctrl-C stops new VMs from starting and cancels running vSphere tasks; a second
   Ctrl-C aborts. `--dry-run` prints each VM's equivalent commands.
+- `deploy-vm --range --wait` waits for the whole batch together once every VM has been
+  deployed, so waiting never holds a `-j` slot. `deploy-stack` is the same engine with
+  per-VM base, CPUs, RAM and network (one datastore per stack); the capacity check
+  uses each VM's own size.
 - `update-vm` powers a running VM off **hard** before updating it. Shut the
   guests down cleanly first when that matters.
 
@@ -241,7 +310,8 @@ update-vm -n 'cbom-ha-{n}' --range 91-96 -c 4 -r 8192 --remove-iso -o -j 6
 
 | Command       | Backed by   | Purpose                                      |
 |---------------|-------------|----------------------------------------------|
-| `deploy-vm`   | recipes     | Generate config, pack the ISO, clone and power on — in one step |
+| `deploy-vm`   | recipes     | Generate config, pack the ISO, clone and power on — in one step; `--install/--run/--add-user/--ssh-key` set up apps and users, `--wait` reports the first boot |
+| `deploy-stack`| recipes     | Deploy every VM of a TOML stack file as one checked batch |
 | `install-base`| recipes     | Create and autoinstall a Linux `-base-pre` VM from scratch |
 | `bake-base`   | recipes     | Generalize a Linux `-base-pre` clone into the base VM |
 | `gen-hostname`| configgen   | Generate a per-VM hostname first-boot script |
@@ -259,8 +329,11 @@ The ESXi password comes from `-p`, else `$VMSETUP_PASSWORD`, else a prompt.
 Exit codes for the ESXi commands: `2` connection or login failed, `3` VM already
 exists / not found, `4` other failure, `5` config ISO could not be built, `6` not
 enough datastore space, `7` a bake or install did not finish within `--timeout`,
-`8` one or more VMs in a `--range` batch failed (see the summary), `130` a batch
-was cancelled with Ctrl-C.
+`8` one or more VMs in a `--range` batch or a stack failed or, with `--wait`, were not
+ready (see the summary), `9` `--wait`: the first boot reported a failure, `10` `--wait`:
+no status was reported (the base predates `--wait`; re-run `bake-base`), `130` a batch
+or a wait was cancelled with Ctrl-C. For one VM, `--wait` exits `7` if the first boot did
+not finish within `--timeout`.
 
 ## Config file
 
@@ -291,12 +364,15 @@ dns1 = "192.168.1.10"
   like `--profile nope`.
 - **Keys** are the long option names: `server user port datastore base network
   guest-os cpus ram max-usage platform backend dhcp prefix gateway dns1 dns2
-  dns-suffix`, plus `installer seed disk-gb` for `install-base`. Each command uses
+  dns-suffix`, plus `installer seed disk-gb` for `install-base`, and `ssh-key` (one
+  public key or a list; `deploy-vm` appends `--ssh-key` flags to it) and `ssh-user`
+  for `deploy-vm`. Each command uses
   the ones it has an option for; `update-vm` and
   `upload-file` take only the connection keys (`server user port datastore`), so a
   profile's `cpus`/`ram` can never resize an existing VM.
-- **Not configurable:** anything naming one VM (name, IP, MAC), passwords, and
-  on/off switches like `--power-on`. An unknown key or invalid value is an error
+- **Not configurable:** anything naming one VM (name, IP, MAC), passwords, the per-VM
+  first-boot content (`--install`, `--run`, `--add-user`; use a stack file), and
+  on/off switches like `--power-on` and `--wait`. An unknown key or invalid value is an error
   that names the file.
 - `--no-dhcp` overrides `dhcp = true`, and so does passing `--ip` to `deploy-vm`.
   With `deploy-vm --dhcp`, a profile's `prefix` and `gateway` are dropped. On
